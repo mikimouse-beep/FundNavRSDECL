@@ -29,8 +29,7 @@ jobs:
       - name: Namesti knjižnice
         run: |
           python -m pip install --upgrade pip
-          pip install pandas playwright
-          python -m playwright install --with-deps chromium
+          pip install pandas requests
 
       - name: Zaženi unicredit.py
         run: python unicredit.py
