@@ -1,11 +1,9 @@
-import json
 import os
 import sys
 import time
-from urllib.parse import urlencode
 
 import pandas as pd
-from playwright.sync_api import sync_playwright
+import requests
 
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -17,72 +15,49 @@ PAGE_SIZE = 25
 
 COLUMNS = ["Post_Date", "Sklad", "Amount", "PricePerUnit", "Num"]
 
-# Možna besedila gumba za piškotke / "Nadaljuj"
-CONSENT_TEXTS = [
-    "Nadaljuj",
-    "Nastavi",
-    "Nastavite",
-    "Prihvati",
-    "Prihvatam",
-    "Slažem se",
-    "Accept",
-    "Continue",
-]
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "sl-SI,sl;q=0.9,en-US;q=0.8,en;q=0.7,sr;q=0.6",
+    "Referer": UNICREDIT_HOME,
+    "Origin": "https://www.unicreditinvest.rs",
+}
 
 
-def build_api_url(page_num):
-    params = {
+def api_params(page_num):
+    return {
         "pagination[page]": page_num,
         "pagination[pageSize]": PAGE_SIZE,
         "populate[heroImage]": "true",
         "populate[documents][populate][document]": "true",
         "populate[dailyValues]": "true",
     }
-    return f"{UNICREDIT_API}?{urlencode(params)}"
 
 
-def click_consent(page):
-    for text in CONSENT_TEXTS:
-        try:
-            page.get_by_text(text, exact=False).first.click(timeout=2000)
-            print(f"Kliknjen gumb: {text}")
-            page.wait_for_timeout(1000)
-            return
-        except Exception:
-            continue
-    print("Gumba za nadaljevanje nisem našel ali ni bil potreben.")
-
-
-def fetch_json(page, url, retries=3):
-    """API kličemo znotraj brskalnika, da gredo zraven piškotki in pravi headerji."""
-    js = """
-    async (url) => {
-        const r = await fetch(url, {
-            headers: { "Accept": "application/json, text/plain, */*" },
-            credentials: "include",
-        });
-        return { status: r.status, text: await r.text() };
-    }
-    """
-
+def fetch_page(session, page_num, retries=3, timeout=60):
     for attempt in range(1, retries + 1):
         try:
-            result = page.evaluate(js, url)
-            print(f"API status: {result['status']} (poskus {attempt})")
+            resp = session.get(UNICREDIT_API, params=api_params(page_num), timeout=timeout)
+            print(f"API stran {page_num}: status {resp.status_code} (poskus {attempt})")
 
-            if result["status"] == 200:
-                return json.loads(result["text"])
+            if resp.status_code == 403:
+                print("Dostop zavrnjen (403). Začetek odgovora:")
+                print(resp.text[:300])
+                return None  # ponavljanje pri blokadi nima smisla
 
-            print(result["text"][:300])
+            resp.raise_for_status()
+            return resp.json()
 
-            # Rezerva: odpremo API URL neposredno v zavihku
-            page.goto(url, wait_until="networkidle", timeout=60000)
-            body = page.locator("body").inner_text()
-            return json.loads(body)
+        except requests.exceptions.RequestException as e:
+            print(f"Napaka pri HTTP zahtevi: {e}")
+        except ValueError as e:
+            print(f"Odgovor ni JSON: {e}")
 
-        except Exception as e:
-            print(f"Napaka pri klicu API: {e}")
-            time.sleep(5)
+        time.sleep(5)
 
     return None
 
@@ -113,92 +88,64 @@ def item_to_df(item):
         return pd.DataFrame(columns=COLUMNS)
 
     df = pd.DataFrame(daily_values)
-
     for col in ["date", "netAssets", "priceRSD"]:
         if col not in df.columns:
             df[col] = None
 
     df["Sklad"] = sklad
-    # Vzamemo samo YYYY-MM-DD, da časovni pas ne premakne datuma
-    df["Post_Date"] = pd.to_datetime(
-        df["date"].astype(str).str[:10],
-        errors="coerce",
-    )
+    # Samo YYYY-MM-DD, da časovni pas ne premakne datuma
+    df["Post_Date"] = pd.to_datetime(df["date"].astype(str).str[:10], errors="coerce")
     df["Amount"] = pd.to_numeric(df["netAssets"], errors="coerce")
     df["PricePerUnit"] = pd.to_numeric(df["priceRSD"], errors="coerce")
-    df["Num"] = df["Amount"] / df["PricePerUnit"].replace(0, pd.NA)
+    df["Num"] = df["Amount"] / df["PricePerUnit"].where(df["PricePerUnit"] != 0)
 
     df = df[COLUMNS].dropna(subset=["Post_Date"]).sort_values("Post_Date")
-
     print(f"{sklad}: prebranih vrstic {len(df)}")
     return df
 
 
 def fetch_unicredit_all():
+    session = requests.Session()
+    session.headers.update(HEADERS)
+
+    # Najprej domača stran, da dobimo morebitne piškotke
+    try:
+        home = session.get(UNICREDIT_HOME, timeout=60)
+        print(f"Domača stran: status {home.status_code}")
+    except requests.exceptions.RequestException as e:
+        print(f"Domača stran ni dosegljiva: {e}")
+
     all_frames = []
+    page_num, page_count = 1, 1
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            locale="sr-RS",
-        )
-        page = context.new_page()
+    while page_num <= page_count:
+        payload = fetch_page(session, page_num)
+        if not payload:
+            print(f"NAPAKA: ni podatkov za stran {page_num}")
+            break
 
-        print(f"Odpiram: {UNICREDIT_HOME}")
-        page.goto(UNICREDIT_HOME, wait_until="networkidle", timeout=60000)
-        click_consent(page)
+        for item in payload.get("data", []):
+            df = item_to_df(item)
+            if not df.empty:
+                all_frames.append(df)
 
-        page_num = 1
-        page_count = 1
-
-        while page_num <= page_count:
-            url = build_api_url(page_num)
-            print(f"\n--- API stran {page_num} ---")
-
-            payload = fetch_json(page, url)
-            if not payload:
-                print(f"NAPAKA: ni podatkov za stran {page_num}")
-                break
-
-            for item in payload.get("data", []):
-                df = item_to_df(item)
-                if not df.empty:
-                    all_frames.append(df)
-
-            pagination = payload.get("meta", {}).get("pagination", {})
-            page_count = pagination.get("pageCount", 1) or 1
-            page_num += 1
-
-        browser.close()
+        pagination = payload.get("meta", {}).get("pagination", {})
+        page_count = pagination.get("pageCount", 1) or 1
+        page_num += 1
 
     if not all_frames:
         return pd.DataFrame(columns=COLUMNS)
 
-    df = pd.concat(all_frames, ignore_index=True)
-    df = (
-        df.drop_duplicates(subset=["Sklad", "Post_Date"], keep="last")
+    return (
+        pd.concat(all_frames, ignore_index=True)
+        .drop_duplicates(subset=["Sklad", "Post_Date"], keep="last")
         .sort_values(["Sklad", "Post_Date"])
         .reset_index(drop=True)
     )
-    return df
-
-
-def save_csv(df):
-    df.to_csv(CSV_PATH, index=False, encoding="utf-8-sig")
-    print()
-    print("CSV shranjen:")
-    print(CSV_PATH)
-    print(f"Skupaj vrstic: {len(df)}")
 
 
 def main():
     print("=== UNICREDIT START ===")
-
     df = fetch_unicredit_all()
 
     if df.empty:
@@ -206,7 +153,9 @@ def main():
         print("NAPAKA: nobenih podatkov ni bilo pridobljenih.")
         sys.exit(1)
 
-    save_csv(df)
+    df.to_csv(CSV_PATH, index=False, encoding="utf-8-sig")
+    print(f"\nCSV shranjen: {CSV_PATH}")
+    print(f"Skupaj vrstic: {len(df)}")
     print("=== UNICREDIT DONE ===")
 
 
